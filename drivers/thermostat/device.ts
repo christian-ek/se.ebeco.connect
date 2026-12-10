@@ -2,6 +2,7 @@
 
 import Homey from "homey";
 import { EbecoApi } from "../../lib/api";
+import { ThermostatState } from "../../lib/thermostat-state";
 import type {
   Device,
   ThermostatProgram,
@@ -14,13 +15,12 @@ import type {
 
 class ThermostatDevice extends Homey.Device {
   declare homey: any;
-  private pauseDeviceUpdates: boolean = false;
+  private stateUpdates!: ThermostatState;
   private device!: DeviceData;
   private api!: EbecoApi;
   private interval!: NodeJS.Timeout;
 
   async onInit(): Promise<void> {
-    this.pauseDeviceUpdates = false;
     this.device = this.getData();
     this.log("device loaded");
     this.printInfo();
@@ -29,6 +29,12 @@ class ThermostatDevice extends Homey.Device {
       this.getSetting("username"),
       this.getSetting("password"),
       this.homey
+    );
+
+    this.stateUpdates = new ThermostatState(
+      this.device.id,
+      (request) => this.api.updateDeviceState(request),
+      async (capability, value) => { await this.setCapabilityValue(capability, value); }
     );
 
     let updateInterval = Number(this.getSetting("interval")) * 1000;
@@ -78,52 +84,44 @@ class ThermostatDevice extends Homey.Device {
     const { device } = this;
 
     try {
-      const data: Device = await this.api.getDevice(device.id);
-      this.log(data);
+      await this.stateUpdates.poll(
+        () => this.api.getDevice(device.id),
+        async (data: Device) => {
+          this.log(data);
 
-      if (!this.pauseDeviceUpdates) {
-        await this.setCapabilityValue(
-          "target_temperature",
-          parseFloat(data.temperatureSet.toString())
-        );
-      }
+          if (this.getSetting("regulator") === "temperatureFloor") {
+            await this.setCapabilityValue(
+              "measure_temperature",
+              data.temperatureFloor
+            );
+            await this.setCapabilityValue(
+              "measure_temperature.alt",
+              data.temperatureRoom
+            );
+          } else if (this.getSetting("regulator") === "temperatureRoom") {
+            await this.setCapabilityValue(
+              "measure_temperature",
+              data.temperatureRoom
+            );
+            await this.setCapabilityValue(
+              "measure_temperature.alt",
+              data.temperatureFloor
+            );
+          }
 
-      if (this.getSetting("regulator") === "temperatureFloor") {
-        await this.setCapabilityValue(
-          "measure_temperature",
-          data.temperatureFloor
-        );
-        await this.setCapabilityValue(
-          "measure_temperature.alt",
-          data.temperatureRoom
-        );
-      } else if (this.getSetting("regulator") === "temperatureRoom") {
-        await this.setCapabilityValue(
-          "measure_temperature",
-          data.temperatureRoom
-        );
-        await this.setCapabilityValue(
-          "measure_temperature.alt",
-          data.temperatureFloor
-        );
-      }
+          if (data.relayOn) {
+            await this.setCapabilityValue("measure_power", data.installedEffect);
+          } else {
+            await this.setCapabilityValue("measure_power", 0.5);
+          }
 
-      if (data.relayOn) {
-        await this.setCapabilityValue("measure_power", data.installedEffect);
-      } else {
-        await this.setCapabilityValue("measure_power", 0.5);
-      }
+          // Calculate and update cumulative energy consumption
+          await this.updateCumulativeEnergy(
+            data.todaysOnMinutes,
+            data.installedEffect
+          );
 
-      // Calculate and update cumulative energy consumption
-      await this.updateCumulativeEnergy(
-        data.todaysOnMinutes,
-        data.installedEffect
-      );
-
-      await this.setCapabilityValue("onoff", data.powerOn);
-      await this.setCapabilityValue(
-        "thermostat_program",
-        (data.selectedProgram as ThermostatProgram) || "Manual"
+        }
       );
     } catch (err) {
       this.error(err);
@@ -216,66 +214,15 @@ class ThermostatDevice extends Homey.Device {
   }
 
   async onCapabilitySetTemperature(value: number): Promise<void> {
-    try {
-      await this.setCapabilityValue("target_temperature", value);
-      await this.updateCapabilityValues();
-      /* Pause device from updating temperature for 2 minutes
-      so that the API will return the correct target temp */
-      this.pauseDeviceUpdates = true;
-      setTimeout(() => {
-        this.pauseDeviceUpdates = false;
-      }, 120000);
-    } catch (err) {
-      this.error(err);
-    }
+    await this.stateUpdates.setTemperature(value);
   }
 
-  async onCapabilitySetThermostatProgram(
-    value: ThermostatProgram
-  ): Promise<void> {
-    /**
-     * Not allowed to set these values.
-     * They are only for representation in case they are set on the thermostat.
-     * */
-    const notAllowedValues = ["Hotel", "Remote"];
-
-    // Check if the value is in the notAllowedValues list, in that case we do nothing
-    if (notAllowedValues.includes(value)) {
-      return;
-    }
-
-    try {
-      await this.setCapabilityValue("thermostat_program", value);
-      await this.updateCapabilityValues();
-    } catch (err) {
-      this.error(err);
-    }
+  async onCapabilitySetThermostatProgram(value: ThermostatProgram): Promise<void> {
+    await this.stateUpdates.setProgram(value);
   }
 
   async onCapabilitySetOnOff(value: boolean): Promise<void> {
-    try {
-      await this.setCapabilityValue("onoff", value);
-      await this.updateCapabilityValues();
-    } catch (err) {
-      this.error(err);
-    }
-  }
-
-  async updateCapabilityValues(): Promise<void> {
-    const { device } = this;
-
-    const data = {
-      id: device.id,
-      powerOn: this.getCapabilityValue("onoff"),
-      selectedProgram: this.getCapabilityValue("thermostat_program"),
-      temperatureSet: this.getCapabilityValue("target_temperature"),
-    };
-
-    try {
-      await this.api.updateDeviceState(data);
-    } catch (err) {
-      this.error(err);
-    }
+    await this.stateUpdates.setPower(value);
   }
 
   printInfo(): void {

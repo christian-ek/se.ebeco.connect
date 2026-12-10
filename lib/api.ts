@@ -325,9 +325,16 @@ export class EbecoApi extends Homey.SimpleClass {
       const deviceIndex = this.mockDevices.findIndex(
         (device) => device.id === updatedState.id
       );
-      if (deviceIndex !== -1 && updatedState.temperatureSet !== undefined) {
-        this.mockDevices[deviceIndex].temperatureSet =
-          updatedState.temperatureSet;
+      if (deviceIndex === -1) return Promise.resolve(false);
+      const device = this.mockDevices[deviceIndex];
+      if (updatedState.temperatureSet !== undefined) {
+        device.temperatureSet = updatedState.temperatureSet;
+      }
+      if (updatedState.powerOn !== undefined) {
+        device.powerOn = updatedState.powerOn;
+      }
+      if (updatedState.selectedProgram !== undefined) {
+        device.selectedProgram = updatedState.selectedProgram;
       }
       return Promise.resolve(true);
     }
